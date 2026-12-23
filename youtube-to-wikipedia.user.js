@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.15
+// @version      1.16
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -11,6 +11,7 @@
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_info
 // @grant        GM_setClipboard
 // @connect      en.wikipedia.org
 // ==/UserScript==
@@ -45,6 +46,12 @@
     }
     ytd-watch-next-secondary-results-renderer ytd-reel-shelf-renderer :is(#left-arrow, #right-arrow) {
       display: none !important;
+    }
+    /* Home page Shorts: same width as the regular home page cards */
+    ytd-browse[page-subtype="home"] ytd-rich-shelf-renderer ytd-rich-item-renderer[data-wiki-title] {
+      width: var(--wiki-home-width, 400px) !important; max-width: none !important;
+      margin-left: var(--wiki-home-gap, 8px) !important;
+      margin-right: var(--wiki-home-gap, 8px) !important;
     }
     ytm-shorts-lockup-view-model[data-wiki-title],
     ytm-shorts-lockup-view-model-v2:has([data-wiki-title]),
@@ -118,44 +125,71 @@
     .wiki-p { margin-bottom: 8px; }
   `);
 
-  // ---------- Test results: remembers each match so it can be copied ----------
+  // ---------- Report button: copies everything needed to find problems ----------
 
+  // Remembers how each video title was matched since the page was loaded
   const results = new Map();
+  const VERSION = GM_info.script.version;
 
-  GM_registerMenuCommand('Copy test results', () => {
-    if (!results.size) {
-      alert('No results yet. Scroll through some videos first.');
-      return;
+  // Counts repeated values, such as "400px x24, 234px x10"
+  function countEach(values) {
+    const counts = new Map();
+    for (const v of values) counts.set(v, (counts.get(v) || 0) + 1);
+    return [...counts].map(([v, n]) => `${v} x${n}`).join(', ') || 'none';
+  }
+
+  function describeArea(spot) {
+    const lines = ['', '--- ' + spot];
+    const videos = [...document.querySelectorAll(spot)];
+    const pairs = videos
+      .map(video => ({ video, card: video.querySelector(':scope > .wiki-card') }))
+      .filter(p => p.card);
+    lines.push(`found ${videos.length}, replaced ${pairs.length}`);
+    if (!pairs.length) return lines;
+
+    const cards = pairs.map(p => p.card);
+    const isShort = video => !!video.querySelector('a[href*="/shorts/"]');
+    const boxSize = card => {
+      const size = card.querySelector('.wiki-box').getBoundingClientRect();
+      return `${Math.round(size.width)}x${Math.round(size.height)}px`;
+    };
+    lines.push('regular card sizes: ' + countEach(pairs.filter(p => !isShort(p.video)).map(p => boxSize(p.card))));
+    lines.push('Shorts card sizes: ' + countEach(pairs.filter(p => isShort(p.video)).map(p => boxSize(p.card))));
+    lines.push('not looked up yet: ' + cards.filter(c => c.dataset.state === 'waiting').length);
+    lines.push('with picture: ' + cards.filter(c => c.querySelector('img')).length);
+    lines.push('full article loaded: ' + cards.filter(c => c.wikiLoaded).length);
+
+    const guesses = cards.filter(c => c.querySelector('.wiki-guess'));
+    const plain = guesses.filter(c => !c.querySelector('.wiki-hit'));
+    lines.push(`guessed: ${guesses.length}, without underlines: ${plain.length}`);
+    for (const c of plain) lines.push('  no underline: ' + c.dataset.search);
+    const hit = guesses.map(c => c.querySelector('.wiki-hit')).find(Boolean);
+    if (hit) {
+      const style = getComputedStyle(hit);
+      lines.push(`underline style: ${style.textDecorationLine} ${style.textDecorationThickness} ${style.textDecorationColor}`);
     }
-    const lines = [...results].map(([title, article]) => `${title} => ${article}`);
-    GM_setClipboard(lines.join('\n'), 'text');
-    alert(`Copied ${lines.length} results.`);
-  });
 
-  // Copies what the script found on the page, to help fix layout problems
-  GM_registerMenuCommand('Copy layout report', () => {
-    const lines = ['Version 1.15 on ' + location.pathname];
-    for (const spot of SPOTS) {
-      const videos = [...document.querySelectorAll(spot)];
-      const cards = videos.map(v => v.querySelector(':scope > .wiki-card')).filter(Boolean);
-      const noChannel = cards.filter(c => !c.dataset.channel).length;
-      lines.push('', spot, `found ${videos.length}, replaced ${cards.length}, no channel ${noChannel}`);
-      if (!videos.length) continue;
-      const widths = new Set(cards.map(c => Math.round(c.getBoundingClientRect().width)));
-      lines.push('card widths: ' + [...widths].join(', '));
-      // Show how YouTube labels each piece of text in one example video
-      for (const node of getTexts(videos[0])) {
+    const noChannel = pairs.filter(p => !p.card.dataset.channel);
+    lines.push('no channel name: ' + noChannel.length);
+    for (const p of noChannel) lines.push(`  ${isShort(p.video) ? 'Short' : 'VIDEO'}: ${p.card.dataset.search}`);
+
+    // How YouTube labels each piece of text, for one regular video and one Short
+    for (const short of [false, true]) {
+      const example = pairs.find(p => isShort(p.video) === short);
+      if (!example) continue;
+      lines.push(`example ${short ? 'Short' : 'video'}, channel shown: ${example.card.dataset.channel || '(none)'}`);
+      for (const node of getTexts(example.video)) {
         const parent = node.parentElement;
         if (parent.closest('.wiki-card')) continue;
         lines.push(`  "${node.data.trim()}" in ${parent.localName}.${parent.getAttribute('class') || ''}`);
       }
-      const guesses = cards.filter(c => c.querySelector('.wiki-guess'));
-      const underlined = guesses.filter(c => c.querySelector('.wiki-hit'));
-      lines.push(`  guessed cards ${guesses.length}, with underlines ${underlined.length}`);
-      if (cards[0]) lines.push('  channel shown: ' + (cards[0].dataset.channel || '(none)'));
     }
-    // Videos on the home page or sidebar that the script did not replace
-    const missed = new Set();
+    return lines;
+  }
+
+  // Videos on the home page or sidebar that the script did not replace
+  function describeMissed() {
+    const missed = [];
     for (const area of ['ytd-browse[page-subtype="home"]', 'ytd-watch-next-secondary-results-renderer']) {
       for (const link of document.querySelectorAll(`${area} a[href*="/watch?v="], ${area} a[href*="/shorts/"]`)) {
         if (link.closest('[data-wiki-title]')) continue;
@@ -163,12 +197,35 @@
         for (let el = link.parentElement; el && path.length < 4; el = el.parentElement) {
           if (el.localName.includes('-')) path.push(el.localName);
         }
-        missed.add(path.join(' < '));
+        const isAd = link.closest('ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer');
+        missed.push((isAd ? '[ad] ' : '[NOT AN AD] ') + path.join(' < '));
       }
     }
-    lines.push('', 'Not replaced:', ...(missed.size ? missed : ['none']));
+    return [...new Set(missed)];
+  }
+
+  GM_registerMenuCommand(`Copy full report (v${VERSION})`, () => {
+    const matches = [...results].map(([title, result]) => ({ title, ...result }));
+    const lines = [
+      `YouTube to Wikipedia v${VERSION}`,
+      `page: ${location.pathname}`,
+      `window: ${innerWidth}x${innerHeight}`,
+      `dark mode: ${document.documentElement.hasAttribute('dark') ? 'yes' : 'no'}`,
+      `card scrolling: ${scrollOn ? 'on' : 'off'}`,
+      `lookups running: ${running}, in line: ${waiting.length}`,
+      '',
+      `=== MATCHES (${matches.length}) ===`,
+      'totals: ' + countEach(matches.map(m => m.how)),
+      ...matches.map(m => `${m.title} => ${m.article} [${m.how}${m.details ? ': ' + m.details : ''}]`),
+      '',
+      '=== LAYOUT ===',
+      ...SPOTS.flatMap(describeArea),
+      '',
+      '=== NOT REPLACED ===',
+      ...describeMissed(),
+    ];
     GM_setClipboard(lines.join('\n'), 'text');
-    alert('Copied the layout report.');
+    alert(`Copied the full report (v${VERSION}, ${matches.length} matches).`);
   });
 
   // ---------- Menu switch: scrolling inside cards ----------
@@ -306,7 +363,11 @@
   async function findArticle(title) {
     // Best clue: a full name such as "Mark Rober" or "Mario Kart 8"
     const name = await findExactName(title);
-    if (name) return getPreview({ titles: name });
+    if (name) {
+      const page = await getPreview({ titles: name });
+      if (page) page.how = 'exact name';
+      return page;
+    }
 
     const words = getKeywords(title);
     if (!words.length) return null;
@@ -317,6 +378,7 @@
     if (!page && words.length > 1) page = await searchArticle(words.join(' OR '));
     if (page) {
       page.isGuess = !isNamedIn(page.title, title);
+      page.how = page.isGuess ? 'guess' : 'search';
       page.words = words;
     }
     return page;
@@ -333,10 +395,13 @@
       const answer = new Promise((resolve, reject) => waiting.push({ title, resolve, reject }));
       saved.set(title, answer);
       answer.then(
-        page => results.set(title, page ? page.title + (page.isGuess ? ' [guess]' : '') : 'No matching article'),
-        () => {
+        page => results.set(title, page
+          ? { article: page.title, how: page.how, details: page.words?.join(', ') }
+          : { article: 'none', how: 'no match' }),
+        error => {
           saved.delete(title);
-          results.set(title, 'Wikipedia did not respond');
+          const reason = error instanceof Error ? error.message : 'connection problem or timeout';
+          results.set(title, { article: 'none', how: 'failed', details: reason });
         }
       );
       runNext();
@@ -515,6 +580,7 @@
       if (!entry.isIntersecting) continue;
       const card = entry.target;
       watcher.unobserve(card);
+      card.dataset.state = 'looked up';
       getArticle(card.dataset.search).then(
         page => page
           ? fillCard(card, page.title, page.extract || 'Open the article to read more.', page)
@@ -548,6 +614,7 @@
     card.dataset.search = title;
     card.addEventListener('click', e => e.stopPropagation());
     card.dataset.channel = channel;
+    card.dataset.state = 'waiting';
     openOnHover(card);
     fillCard(card, 'Finding article…', '');
 
@@ -556,6 +623,22 @@
     watcher.observe(card);
   }
 
+  // Measure a regular home page card so that Shorts can copy its width
+  function matchHomeWidth() {
+    const regular = [...document.querySelectorAll(
+      'ytd-browse[page-subtype="home"] ytd-rich-item-renderer[data-wiki-title]'
+    )].find(v => v.offsetWidth && !v.closest('ytd-rich-shelf-renderer'));
+    if (!regular) return;
+    const root = document.documentElement.style;
+    const width = regular.getBoundingClientRect().width + 'px';
+    if (root.getPropertyValue('--wiki-home-width') === width) return;
+    root.setProperty('--wiki-home-width', width);
+    root.setProperty('--wiki-home-gap', getComputedStyle(regular).marginRight);
+  }
+
   // YouTube keeps loading more videos, so check again regularly
-  setInterval(() => document.querySelectorAll(SPOTS.join(',')).forEach(replaceVideo), 700);
+  setInterval(() => {
+    document.querySelectorAll(SPOTS.join(',')).forEach(replaceVideo);
+    matchHomeWidth();
+  }, 700);
 })();
