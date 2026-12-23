@@ -4,6 +4,8 @@ A Tampermonkey script that turns desktop YouTube recommendations into relevant W
 
 Recommended videos on the home page and in the video page sidebar become Wikipedia previews with a title, picture and summary. Search, subscriptions and channel pages stay the same.
 
+![Three YouTube recommendations shown as Wikipedia previews: Super Smash Bros. Melee, Avengers: Doomsday and Blindfold chess](images/example.png)
+
 ## Setup
 
 [Tampermonkey](https://www.tampermonkey.net/) is a free browser add-on that runs small programs, called scripts, on websites. This project is one of those scripts. No coding is needed.
