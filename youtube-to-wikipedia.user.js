@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.21
+// @version      1.22
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -538,15 +538,22 @@
     const real = new Set((answer.pages || [])
       .filter(p => p.ns === 0 && !p.missing && !p.pageprops)
       .map(p => p.title));
+    // The longest match wins; for equal lengths, a proper name such as
+    // "Avengers: Doomsday" beats a general topic such as "Character animation"
+    let topic = null;
     for (const phrase of phrases) {
+      const size = phrase.split(/\s+/).length;
+      if (topic && size < topic.size) break;
       for (let name of [phrase, phrase.toLowerCase()]) {
         for (let i = 0; i < 3 && forward.has(name); i++) name = forward.get(name);
         // Ordinary lowercase words such as "don't play" are not the song "Don't Play"
         const ordinaryWords = /^\p{Ll}+[\s'’]/u.test(phrase) && /\s\p{Lu}/u.test(name);
-        if (real.has(name) && !ordinaryWords) return name;
+        if (!real.has(name) || ordinaryWords) continue;
+        if (/\s\p{Lu}/u.test(name.replace(/\([^)]*\)/g, ''))) return name;
+        topic ??= { name, size };
       }
     }
-    return null;
+    return topic?.name || null;
   }
 
   // True when every word of the article name is in the video title
