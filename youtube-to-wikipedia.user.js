@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.20
+// @version      1.21
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -22,6 +22,9 @@
   // Where recommended videos appear: the home page and the watch page sidebar
   const SPOTS = [
     'ytd-browse[page-subtype="home"] ytd-rich-item-renderer',
+    // "YouTube featured" rows on the home page (podcasts, shows and movies)
+    'ytd-browse[page-subtype="home"] ytd-brand-video-shelf-renderer yt-lockup-view-model',
+    'ytd-browse[page-subtype="home"] ytd-brand-video-shelf-renderer ytd-rich-grid-media',
     'ytd-watch-next-secondary-results-renderer yt-lockup-view-model',
     'ytd-watch-next-secondary-results-renderer ytd-compact-video-renderer',
     // Shorts in the sidebar (new and old YouTube layouts)
@@ -52,6 +55,11 @@
       width: var(--wiki-home-width, 400px) !important; max-width: none !important;
       margin-left: var(--wiki-home-gap, 8px) !important;
       margin-right: var(--wiki-home-gap, 8px) !important;
+    }
+    /* "YouTube featured" rows: also the same width */
+    ytd-brand-video-shelf-renderer :is(yt-lockup-view-model, ytd-rich-grid-media)[data-wiki-title] {
+      display: block !important; flex: none !important; box-sizing: border-box !important;
+      width: var(--wiki-home-width, 400px) !important; max-width: 100% !important;
     }
     ytm-shorts-lockup-view-model[data-wiki-title],
     ytm-shorts-lockup-view-model-v2:has([data-wiki-title]),
@@ -148,6 +156,8 @@
       .filter(p => p.card);
     lines.push(`found ${videos.length}, replaced ${pairs.length}`);
     if (!pairs.length) return lines;
+    // YouTube keeps the last page in memory, so its cards may still exist unseen
+    if (!pairs.some(p => p.card.offsetWidth)) return [...lines, 'on a page that is not showing, details skipped'];
 
     const cards = pairs.map(p => p.card);
     const isShort = video => !!video.querySelector('a[href*="/shorts/"]');
