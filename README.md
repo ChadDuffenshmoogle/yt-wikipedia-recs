@@ -24,13 +24,15 @@ No such switch? Open `chrome://extensions` or `edge://extensions` and turn on **
 
 ### 3. Add the script
 
+**Quick way:** [open this link](https://github.com/ChadDuffenshmoogle/yt-wikipedia-recs/raw/main/youtube-to-wikipedia.user.js) and click **Install**.
+
+**If that does not work,** copy and paste it:
+
 1. Open [the script](https://github.com/ChadDuffenshmoogle/yt-wikipedia-recs/blob/main/youtube-to-wikipedia.user.js) and click the **Copy raw file** icon at the top right of the code.
 2. Click the Tampermonkey icon and choose **Create a new script**.
 3. Delete everything in the editor that opens.
 4. Paste the script with **Ctrl+V** (**Cmd+V** on Mac).
 5. Save with **Ctrl+S** (**Cmd+S** on Mac).
-
-Shortcut: [open this link](https://github.com/ChadDuffenshmoogle/yt-wikipedia-recs/raw/main/youtube-to-wikipedia.user.js) and click **Install** instead of copying and pasting.
 
 ### 4. Open YouTube
 
