@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.10
+// @version      1.11
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -85,12 +85,12 @@
       padding-bottom: 3px; border-bottom: 1px solid var(--line);
     }
     .wiki-name { font-size: 24px; overflow-wrap: break-word; }
-    /* Small "?" circle after the name of a guessed article */
+    /* Small "?" circle in the top right corner of a guessed article */
     .wiki-guess {
-      display: inline-block; box-sizing: border-box; width: 16px; height: 16px;
-      margin-left: 7px; border: 1px solid currentColor; border-radius: 50%;
+      float: right; box-sizing: border-box; width: 16px; height: 16px;
+      margin: 7px 0 0 8px; border: 1px solid currentColor; border-radius: 50%;
       font: 700 11px/14px Arial, Helvetica, sans-serif; text-align: center;
-      vertical-align: middle; opacity: .65;
+      opacity: .65;
     }
     .wiki-h2 { font-size: 20px; margin: 16px 0 6px; }
     .wiki-h3 { font-size: 15px; font-weight: 700; margin: 12px 0 4px; }
@@ -119,7 +119,7 @@
 
   // Copies what the script found on the page, to help fix layout problems
   GM_registerMenuCommand('Copy layout report', () => {
-    const lines = ['Version 1.10 on ' + location.pathname];
+    const lines = ['Version 1.11 on ' + location.pathname];
     for (const spot of SPOTS) {
       const videos = [...document.querySelectorAll(spot)];
       const cards = videos.map(v => v.querySelector(':scope > .wiki-card')).filter(Boolean);
@@ -283,6 +283,20 @@
     return split(articleName.replace(/\([^)]*\)/g, ' ')).every(w => titleWords.has(w));
   }
 
+  // Text shown when the mouse rests on the "?" icon
+  function describeGuess(title, tried) {
+    const phrases = getPhrases(title);
+    const steps = [...tried];
+    if (phrases.length) {
+      const more = phrases.length > 6 ? `, and ${phrases.length - 6} more` : '';
+      steps.unshift(`Looked for an article named: ${phrases.slice(0, 6).join(', ')}${more}`);
+    }
+    return [
+      'This article is a guess. What the script tried:',
+      ...steps.map((step, i) => `${i + 1}. ${step} (${i === steps.length - 1 ? 'used the top result' : 'no match'})`),
+    ].join('\n');
+  }
+
   async function findArticle(title) {
     // Best clue: a full name such as "Mark Rober" or "Mario Kart 8"
     const name = await findExactName(title);
@@ -292,10 +306,20 @@
     if (!words.length) return null;
     // Short titles: try to match every word first
     let page = null;
-    if (words.length <= 4) page = await searchArticle(words.join(' '));
+    const tried = [];
+    if (words.length <= 4) {
+      page = await searchArticle(words.join(' '));
+      tried.push(`Searched for all of these words: ${words.join(', ')}`);
+    }
     // Otherwise: accept the best article matching any of the words
-    if (!page && words.length > 1) page = await searchArticle(words.join(' OR '));
-    if (page) page.isGuess = !isNamedIn(page.title, title);
+    if (!page && words.length > 1) {
+      page = await searchArticle(words.join(' OR '));
+      tried.push(`Searched for any of these words: ${words.join(', ')}`);
+    }
+    if (page) {
+      page.isGuess = !isNamedIn(page.title, title);
+      page.tried = describeGuess(title, tried);
+    }
     return page;
   }
 
@@ -392,8 +416,9 @@
       const icon = document.createElement('span');
       icon.className = 'wiki-guess';
       icon.textContent = '?';
-      icon.title = 'Guess: this article name is not in the video title';
-      inside.querySelector('.wiki-name').append(icon);
+      icon.title = page.tried;
+      // Placed before the name so the name wraps around it
+      inside.querySelector('.wiki-name').prepend(icon);
     }
     // The picture goes before the text so the text wraps around it
     if (page?.thumbnail) {
