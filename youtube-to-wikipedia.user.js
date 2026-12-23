@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.11
+// @version      1.12
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -38,12 +38,20 @@
   GM_addStyle(`
     [data-wiki-title] > :not(.wiki-card) { display: none !important; }
     yt-lockup-view-model[data-wiki-title] { display: block !important; }
-    /* Shorts are narrow, so widen them enough to read an article */
+    /* Sidebar Shorts: stack them in a list, the same size as other cards */
+    ytd-watch-next-secondary-results-renderer ytd-reel-shelf-renderer :is(#scroll-container, #items) {
+      display: block !important; width: auto !important; height: auto !important;
+      overflow: visible !important; transform: none !important;
+    }
+    ytd-watch-next-secondary-results-renderer ytd-reel-shelf-renderer :is(#left-arrow, #right-arrow) {
+      display: none !important;
+    }
     ytm-shorts-lockup-view-model[data-wiki-title],
     ytm-shorts-lockup-view-model-v2:has([data-wiki-title]),
     ytd-reel-item-renderer[data-wiki-title] {
-      display: block !important; flex: none !important;
-      width: 300px !important; max-width: none !important; height: auto !important;
+      display: block !important; box-sizing: border-box !important;
+      width: 100% !important; max-width: none !important; height: auto !important;
+      margin: 0 !important; padding: 0 !important;
     }
     .ytp-endscreen-content, .ytp-fullscreen-grid { display: none !important; }
     .wiki-card {
@@ -119,13 +127,15 @@
 
   // Copies what the script found on the page, to help fix layout problems
   GM_registerMenuCommand('Copy layout report', () => {
-    const lines = ['Version 1.11 on ' + location.pathname];
+    const lines = ['Version 1.12 on ' + location.pathname];
     for (const spot of SPOTS) {
       const videos = [...document.querySelectorAll(spot)];
       const cards = videos.map(v => v.querySelector(':scope > .wiki-card')).filter(Boolean);
       const noChannel = cards.filter(c => !c.dataset.channel).length;
       lines.push('', spot, `found ${videos.length}, replaced ${cards.length}, no channel ${noChannel}`);
       if (!videos.length) continue;
+      const widths = new Set(cards.map(c => Math.round(c.getBoundingClientRect().width)));
+      lines.push('card widths: ' + [...widths].join(', '));
       // Show how YouTube labels each piece of text in one example video
       for (const node of getTexts(videos[0])) {
         const parent = node.parentElement;
@@ -283,20 +293,6 @@
     return split(articleName.replace(/\([^)]*\)/g, ' ')).every(w => titleWords.has(w));
   }
 
-  // Text shown when the mouse rests on the "?" icon
-  function describeGuess(title, tried) {
-    const phrases = getPhrases(title);
-    const steps = [...tried];
-    if (phrases.length) {
-      const more = phrases.length > 6 ? `, and ${phrases.length - 6} more` : '';
-      steps.unshift(`Looked for an article named: ${phrases.slice(0, 6).join(', ')}${more}`);
-    }
-    return [
-      'This article is a guess. What the script tried:',
-      ...steps.map((step, i) => `${i + 1}. ${step} (${i === steps.length - 1 ? 'used the top result' : 'no match'})`),
-    ].join('\n');
-  }
-
   async function findArticle(title) {
     // Best clue: a full name such as "Mark Rober" or "Mario Kart 8"
     const name = await findExactName(title);
@@ -306,19 +302,12 @@
     if (!words.length) return null;
     // Short titles: try to match every word first
     let page = null;
-    const tried = [];
-    if (words.length <= 4) {
-      page = await searchArticle(words.join(' '));
-      tried.push(`Searched for all of these words: ${words.join(', ')}`);
-    }
+    if (words.length <= 4) page = await searchArticle(words.join(' '));
     // Otherwise: accept the best article matching any of the words
-    if (!page && words.length > 1) {
-      page = await searchArticle(words.join(' OR '));
-      tried.push(`Searched for any of these words: ${words.join(', ')}`);
-    }
+    if (!page && words.length > 1) page = await searchArticle(words.join(' OR '));
     if (page) {
       page.isGuess = !isNamedIn(page.title, title);
-      page.tried = describeGuess(title, tried);
+      page.tried = 'Guessed from: ' + words.join(', ');
     }
     return page;
   }
