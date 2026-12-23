@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.22
+// @version      1.23
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -328,6 +328,8 @@
       `dark mode: ${document.documentElement.hasAttribute('dark') ? 'yes' : 'no'}`,
       `card scrolling: ${scrollOn ? 'on' : 'off'}`,
       `lookups running: ${running}, in line: ${waiting.length}`,
+      `requests sent: ${speed.sent}, average time: ${Math.round(speed.totalTime / (speed.finished || 1))} ms, refused: ${speed.refused}, in line: ${requests.length}`,
+      `matches from memory: ${speed.fromMemory}, stored: ${memory.size}`,
       '',
       `=== CHECKS (${totals}) ===`,
       ...checks.flatMap(c => [
@@ -411,41 +413,96 @@
       .map(p => p.text);
   }
 
-  function askWikipedia(options) {
+  // Every request to Wikipedia waits in this one line, 3 at a time.
+  // If Wikipedia says "too many requests", the whole line pauses, then tries again.
+  const requests = [];
+  const speed = { sent: 0, finished: 0, totalTime: 0, refused: 0, fromMemory: 0 };
+  let activeRequests = 0;
+  let pausedUntil = 0;
+  let pauseTimer = null;
+
+  // "canWait" puts less important requests, such as captions, at the end of the line
+  function askWikipedia(options, canWait = false) {
     const url = 'https://en.wikipedia.org/w/api.php?' + new URLSearchParams({
       action: 'query', format: 'json', formatversion: '2', ...options,
     });
     return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: 'GET', url, anonymous: true, timeout: 15000,
-        onload: r => {
-          try {
-            if (r.status !== 200) throw new Error('Wikipedia error ' + r.status);
-            const data = JSON.parse(r.responseText);
-            resolve(data.query || data.parse || {});
-          } catch (e) { reject(e); }
-        },
-        onerror: reject,
-        ontimeout: reject,
-      });
+      const job = { url, resolve, reject, canWait, tries: 0 };
+      const firstWaiting = canWait ? -1 : requests.findIndex(other => other.canWait);
+      if (firstWaiting < 0) requests.push(job);
+      else requests.splice(firstWaiting, 0, job);
+      sendRequests();
     });
   }
 
-  // Get the image, title and summary of each article found
-  async function getPreviews(options) {
-    const answer = await askWikipedia({
-      ...options,
-      prop: 'extracts|pageimages|info', inprop: 'url',
-      exintro: '1', explaintext: '1', exsentences: '6', exlimit: 'max',
-      piprop: 'thumbnail|name', pithumbsize: '500',
+  function sendRequests() {
+    const pause = pausedUntil - Date.now();
+    if (pause > 60000) {
+      // Too long to leave cards hanging
+      const minutes = Math.ceil(pause / 60000);
+      for (const job of requests.splice(0)) {
+        job.reject(new Error(`Wikipedia asked for a ${minutes} minute break`));
+      }
+      return;
+    }
+    if (pause > 0) {
+      pauseTimer ??= setTimeout(() => { pauseTimer = null; sendRequests(); }, pause + 50);
+      return;
+    }
+    while (activeRequests < 3 && requests.length) sendOne(requests.shift());
+  }
+
+  function sendOne(job) {
+    const started = Date.now();
+    activeRequests++;
+    speed.sent++;
+    const finish = action => {
+      activeRequests--;
+      speed.finished++;
+      speed.totalTime += Date.now() - started;
+      action();
+      sendRequests();
+    };
+    GM_xmlhttpRequest({
+      method: 'GET', url: job.url, anonymous: true, timeout: 15000,
+      onload: r => finish(() => {
+        if (r.status === 429 || r.status === 503) {
+          speed.refused++;
+          job.tries++;
+          const asked = Number(/^retry-after:\s*(\d+)/im.exec(r.responseHeaders || '')?.[1]) || 0;
+          const seconds = Math.max(asked, 3 * 2 ** job.tries); // 6, 12, then 24 seconds
+          pausedUntil = Math.max(pausedUntil, Date.now() + seconds * 1000);
+          if (job.tries > 3) job.reject(new Error('Wikipedia error ' + r.status));
+          else requests.unshift(job);
+          return;
+        }
+        try {
+          if (r.status !== 200) throw new Error('Wikipedia error ' + r.status);
+          const data = JSON.parse(r.responseText);
+          job.resolve(data.query || data.parse || {});
+        } catch (e) { job.reject(e); }
+      }),
+      onerror: () => finish(() => job.reject(new Error('connection problem'))),
+      ontimeout: () => finish(() => job.reject(new Error('timeout'))),
     });
+  }
+
+  // What to ask for: the image, title and summary of each article found
+  const PREVIEW = {
+    prop: 'extracts|pageimages|info|pageprops', inprop: 'url', ppprop: 'disambiguation',
+    exintro: '1', explaintext: '1', exsentences: '6', exlimit: 'max',
+    piprop: 'thumbnail|name', pithumbsize: '500', pilimit: 'max',
+  };
+
+  async function getPreviews(options) {
+    const answer = await askWikipedia({ ...PREVIEW, ...options });
     return answer.pages || [];
   }
 
-  // Ask Wikipedia for 10 articles, then pick the one closest to the video title
+  // Ask Wikipedia for 5 articles, then pick the one closest to the video title
   async function searchArticle(search, title) {
     const pages = await getPreviews({
-      generator: 'search', gsrsearch: search, gsrlimit: '10', gsrnamespace: '0',
+      generator: 'search', gsrsearch: search, gsrlimit: '5', gsrnamespace: '0',
     });
     if (!pages.length) return null;
     pages.sort((a, b) => a.index - b.index); // Wikipedia's own order
@@ -496,7 +553,7 @@
       const answer = await askWikipedia({
         action: 'parse', page: page.title, section: '0',
         prop: 'text', disablelimitreport: '1', disableeditsection: '1',
-      });
+      }, true);
       const code = answer.text || '';
       const wanted = page.pageimage.replace(/ /g, '_');
       const pictures = [...code.matchAll(/href="[^"]*\/File:([^"]+)"/g)]
@@ -526,18 +583,16 @@
     if (!phrases.length) return null;
     // Wikipedia accepts up to 50 names per request
     const names = [...new Set([...phrases, ...phrases.map(p => p.toLowerCase())])].slice(0, 50);
-    const answer = await askWikipedia({
-      titles: names.join('|'), redirects: '1',
-      prop: 'pageprops', ppprop: 'disambiguation',
-    });
+    // The summaries come along in the same request, which saves a second one
+    const answer = await askWikipedia({ ...PREVIEW, titles: names.join('|'), redirects: '1' });
     // Wikipedia may forward a name to another one, such as a nickname to a full name
     const forward = new Map(
       [...(answer.normalized || []), ...(answer.redirects || [])].map(x => [x.from, x.to])
     );
     // Keep real articles only, not missing pages or "may refer to" lists
-    const real = new Set((answer.pages || [])
+    const real = new Map((answer.pages || [])
       .filter(p => p.ns === 0 && !p.missing && !p.pageprops)
-      .map(p => p.title));
+      .map(p => [p.title, p]));
     // The longest match wins; for equal lengths, a proper name such as
     // "Avengers: Doomsday" beats a general topic such as "Character animation"
     let topic = null;
@@ -549,11 +604,11 @@
         // Ordinary lowercase words such as "don't play" are not the song "Don't Play"
         const ordinaryWords = /^\p{Ll}+[\s'’]/u.test(phrase) && /\s\p{Lu}/u.test(name);
         if (!real.has(name) || ordinaryWords) continue;
-        if (/\s\p{Lu}/u.test(name.replace(/\([^)]*\)/g, ''))) return name;
-        topic ??= { name, size };
+        if (/\s\p{Lu}/u.test(name.replace(/\([^)]*\)/g, ''))) return real.get(name);
+        topic ??= { page: real.get(name), size };
       }
     }
-    return topic?.name || null;
+    return topic?.page || null;
   }
 
   // True when every word of the article name is in the video title
@@ -565,11 +620,12 @@
 
   async function findArticle(title) {
     // Best clue: a full name such as "Mark Rober" or "Mario Kart 8"
-    const name = await findExactName(title);
-    if (name) {
-      const [page] = await getPreviews({ titles: name });
-      if (page) page.how = 'exact name';
-      return page || null;
+    let named = await findExactName(title);
+    if (named) {
+      // Rarely, Wikipedia leaves out the summary when many names match
+      if (!named.extract) named = (await getPreviews({ titles: named.title }))[0] || named;
+      named.how = 'exact name';
+      return named;
     }
 
     const words = getKeywords(title);
@@ -589,18 +645,63 @@
 
   // ---------- Request line: 3 at a time, with saved answers ----------
 
+  // Matches are remembered for 14 days, so a refresh does not ask Wikipedia again.
+  // Raise MATCH_RULES whenever the way articles are chosen changes: that clears the memory.
+  const MATCH_RULES = 1;
+  const MEMORY_DAYS = 14;
+  const MEMORY_SIZE = 500;
+  let memory = readMemory();
+  let memoryTimer = null;
+
+  function readMemory() {
+    const stored = GM_getValue('memory', null);
+    if (stored?.rules !== MATCH_RULES) return new Map();
+    const oldest = Date.now() - MEMORY_DAYS * 24 * 60 * 60 * 1000;
+    return new Map(stored.items.filter(([, item]) => item.time > oldest));
+  }
+
+  function remember(title, page) {
+    const { title: name, extract, thumbnail, fullurl, pageimage, how, words, pick, isGuess, captionText, captionNote } = page;
+    memory.delete(title); // Puts it last, so the oldest ones are dropped first
+    memory.set(title, {
+      time: Date.now(),
+      page: { title: name, extract, thumbnail, fullurl, pageimage, how, words, pick, isGuess, captionText, captionNote },
+    });
+    // Save a few seconds later, so many matches are written at once
+    memoryTimer ??= setTimeout(() => {
+      memoryTimer = null;
+      memory = new Map([...readMemory(), ...memory]); // Keep what other tabs saved
+      GM_setValue('memory', { rules: MATCH_RULES, items: [...memory].slice(-MEMORY_SIZE) });
+    }, 3000);
+  }
+
   const saved = new Map();
   const waiting = [];
   let running = 0;
 
+  function describeMatch(page) {
+    if (!page) return { article: 'none', how: 'no match' };
+    return {
+      article: page.title, how: page.how,
+      details: page.words && `${page.words.join(', ')}; ${page.pick}`,
+    };
+  }
+
   function getArticle(title) {
+    if (!saved.has(title) && memory.has(title)) {
+      const { page } = memory.get(title);
+      speed.fromMemory++;
+      results.set(title, describeMatch(page));
+      saved.set(title, Promise.resolve(page));
+    }
     if (!saved.has(title)) {
       const answer = new Promise((resolve, reject) => waiting.push({ title, resolve, reject }));
       saved.set(title, answer);
       answer.then(
-        page => results.set(title, page
-          ? { article: page.title, how: page.how, details: page.words && `${page.words.join(', ')}; ${page.pick}` }
-          : { article: 'none', how: 'no match' }),
+        page => {
+          results.set(title, describeMatch(page));
+          if (page) remember(title, page);
+        },
         error => {
           saved.delete(title);
           const reason = error instanceof Error ? error.message : 'connection problem or timeout';
@@ -720,7 +821,15 @@
       figure.append(img);
       inside.append(figure);
       // The caption arrives a moment later, so the card does not wait for it
-      page.caption ??= getCaption(page);
+      page.caption ??= page.captionText !== undefined
+        ? Promise.resolve(page.captionText)
+        : getCaption(page).then(text => {
+          if (!page.captionNote.startsWith('failed')) {
+            page.captionText = text;
+            remember(card.dataset.search, page);
+          }
+          return text;
+        });
       page.caption.then(caption => {
         if (caption) addDiv(figure, 'wiki-caption', caption);
         figure.dataset.note = page.captionNote;
@@ -797,7 +906,7 @@
         page => page
           ? fillCard(card, page.title, page.extract || 'Open the article to read more.', page)
           : fillCard(card, 'No matching article', 'Wikipedia has no result for this title.'),
-        () => fillCard(card, 'Wikipedia did not respond', 'Refresh the page to try again.')
+        error => fillCard(card, 'Wikipedia did not respond', `${error.message}. Refresh the page later to try again.`)
       );
     }
   }, { rootMargin: '400px' });
@@ -808,12 +917,15 @@
     if (!title) return;
 
     const oldCard = video.querySelector(':scope > .wiki-card');
-    const channel = getChannel(video);
     if (oldCard && video.dataset.wikiTitle === title) {
       // The channel name can load later than the title
-      if (channel && oldCard.dataset.channel !== channel) showChannel(oldCard, channel);
+      if (!oldCard.dataset.channel) {
+        const lateChannel = getChannel(video);
+        if (lateChannel) showChannel(oldCard, lateChannel);
+      }
       return;
     }
+    const channel = getChannel(video);
     if (oldCard) {
       watcher.unobserve(oldCard);
       oldCard.remove();
