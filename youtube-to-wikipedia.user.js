@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.23
+// @version      1.24
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -487,16 +487,25 @@
     });
   }
 
-  // What to ask for: the image, title and summary of each article found
+  // What to ask for: the image, title, summary and daily views of each article found
   const PREVIEW = {
-    prop: 'extracts|pageimages|info|pageprops', inprop: 'url', ppprop: 'disambiguation',
+    prop: 'extracts|pageimages|info|pageprops|pageviews', pvipdays: '7', inprop: 'url', ppprop: 'disambiguation',
     exintro: '1', explaintext: '1', exsentences: '6', exlimit: 'max',
     piprop: 'thumbnail|name', pithumbsize: '500', pilimit: 'max',
   };
 
   async function getPreviews(options) {
     const answer = await askWikipedia({ ...PREVIEW, ...options });
-    return answer.pages || [];
+    return addViews(answer.pages || []);
+  }
+
+  // Average daily views over the last week; 0 when Wikipedia does not say
+  function addViews(pages) {
+    for (const page of pages) {
+      const days = Object.values(page.pageviews || {}).filter(n => typeof n === 'number');
+      page.views = days.length ? Math.round(days.reduce((a, b) => a + b, 0) / days.length) : 0;
+    }
+    return pages;
   }
 
   // Ask Wikipedia for 5 articles, then pick the one closest to the video title
@@ -512,6 +521,8 @@
     );
     const clues = [...new Set(getKeywords(title).map(getRoot))];
     const titleRoots = getRoots(title);
+    // Unsure = no article name found is fully in the video title
+    const unsure = !pages.some(p => isNamedIn(p.title, title));
     const getScore = (page, position) => {
       const name = page.title.replace(/\([^)]*\)/g, ' ');
       const nameRoots = [...getRoots(name)];
@@ -521,8 +532,10 @@
       // How much of the article name is in the video title (0 to 1)
       const nameFound = nameRoots.length
         ? nameRoots.filter(n => titleRoots.has(n)).length / nameRoots.length : 0;
+      // Popular articles gain up to 0.6, but only when unsure (10,000 views a day = the maximum)
+      const popularity = unsure ? 0.6 * Math.min(1, Math.log10(1 + page.views) / 4) : 0;
       // Later results lose a little, because Wikipedia ranked them lower
-      return cluesFound + nameFound - position * 0.05;
+      return cluesFound + nameFound + popularity - position * 0.05;
     };
     const scores = pages.map(getScore);
     const best = scores.indexOf(Math.max(...scores));
@@ -590,25 +603,32 @@
       [...(answer.normalized || []), ...(answer.redirects || [])].map(x => [x.from, x.to])
     );
     // Keep real articles only, not missing pages or "may refer to" lists
-    const real = new Map((answer.pages || [])
+    const real = new Map(addViews(answer.pages || [])
       .filter(p => p.ns === 0 && !p.missing && !p.pageprops)
       .map(p => [p.title, p]));
-    // The longest match wins; for equal lengths, a proper name such as
-    // "Avengers: Doomsday" beats a general topic such as "Character animation"
-    let topic = null;
+    // Collect the matches that share the longest length
+    const matches = [];
+    let longest = 0;
     for (const phrase of phrases) {
       const size = phrase.split(/\s+/).length;
-      if (topic && size < topic.size) break;
+      if (size < longest) break;
       for (let name of [phrase, phrase.toLowerCase()]) {
         for (let i = 0; i < 3 && forward.has(name); i++) name = forward.get(name);
         // Ordinary lowercase words such as "don't play" are not the song "Don't Play"
         const ordinaryWords = /^\p{Ll}+[\s'’]/u.test(phrase) && /\s\p{Lu}/u.test(name);
         if (!real.has(name) || ordinaryWords) continue;
-        if (/\s\p{Lu}/u.test(name.replace(/\([^)]*\)/g, ''))) return real.get(name);
-        topic ??= { page: real.get(name), size };
+        longest = size;
+        matches.push({
+          page: real.get(name),
+          isProper: /\s\p{Lu}/u.test(name.replace(/\([^)]*\)/g, '')),
+        });
+        break;
       }
     }
-    return topic?.page || null;
+    // A proper name such as "Avengers: Doomsday" beats a general topic such as
+    // "Character animation"; after that, the more popular article wins
+    matches.sort((a, b) => b.isProper - a.isProper || b.page.views - a.page.views);
+    return matches[0]?.page || null;
   }
 
   // True when every word of the article name is in the video title
@@ -623,7 +643,7 @@
     let named = await findExactName(title);
     if (named) {
       // Rarely, Wikipedia leaves out the summary when many names match
-      if (!named.extract) named = (await getPreviews({ titles: named.title }))[0] || named;
+      if (!named.extract) named = { ...named, ...(await getPreviews({ titles: named.title }))[0] };
       named.how = 'exact name';
       return named;
     }
@@ -647,7 +667,7 @@
 
   // Matches are remembered for 14 days, so a refresh does not ask Wikipedia again.
   // Raise MATCH_RULES whenever the way articles are chosen changes: that clears the memory.
-  const MATCH_RULES = 1;
+  const MATCH_RULES = 2;
   const MEMORY_DAYS = 14;
   const MEMORY_SIZE = 500;
   let memory = readMemory();
@@ -661,11 +681,11 @@
   }
 
   function remember(title, page) {
-    const { title: name, extract, thumbnail, fullurl, pageimage, how, words, pick, isGuess, captionText, captionNote } = page;
+    const { title: name, extract, thumbnail, fullurl, pageimage, how, words, pick, views, isGuess, captionText, captionNote } = page;
     memory.delete(title); // Puts it last, so the oldest ones are dropped first
     memory.set(title, {
       time: Date.now(),
-      page: { title: name, extract, thumbnail, fullurl, pageimage, how, words, pick, isGuess, captionText, captionNote },
+      page: { title: name, extract, thumbnail, fullurl, pageimage, how, words, pick, views, isGuess, captionText, captionNote },
     });
     // Save a few seconds later, so many matches are written at once
     memoryTimer ??= setTimeout(() => {
@@ -683,7 +703,7 @@
     if (!page) return { article: 'none', how: 'no match' };
     return {
       article: page.title, how: page.how,
-      details: page.words && `${page.words.join(', ')}; ${page.pick}`,
+      details: (page.words ? `${page.words.join(', ')}; ${page.pick}; ` : '') + `${page.views} views a day`,
     };
   }
 
