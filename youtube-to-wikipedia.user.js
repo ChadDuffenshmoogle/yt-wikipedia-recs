@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.13
+// @version      1.14
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -55,13 +55,13 @@
     }
     .ytp-endscreen-content, .ytp-fullscreen-grid { display: none !important; }
     .wiki-card {
-      --paper: #fff; --ink: #202122; --line: #a2a9b1; --box: #f8f9fa; --box-line: #c8ccd1; --link: #36c;
+      --paper: #fff; --ink: #202122; --line: #a2a9b1; --box: #f8f9fa; --box-line: #c8ccd1; --link: #36c; --hit: #72777d;
       display: block; width: 100%; margin-bottom: 16px;
       text-decoration: none !important; font-family: Arial, Helvetica, sans-serif;
     }
     /* Wikipedia's dark colors, used when YouTube is in dark mode */
     html[dark] .wiki-card {
-      --paper: #101418; --ink: #eaecf0; --line: #54595d; --box: #202122; --box-line: #54595d; --link: #88a3e8;
+      --paper: #101418; --ink: #eaecf0; --line: #54595d; --box: #202122; --box-line: #54595d; --link: #88a3e8; --hit: #a2a9b1;
     }
     /* The original video title and channel name, above the box */
     .wiki-video {
@@ -101,7 +101,7 @@
       opacity: .65;
     }
     /* Words from the video title found in a guessed article */
-    .wiki-hit { text-decoration: underline 1px var(--box-line); text-underline-offset: 3px; }
+    .wiki-hit { text-decoration: underline 1px var(--hit); text-underline-offset: 3px; }
     .wiki-page:has(.wiki-guess:hover) .wiki-hit { text-decoration: underline 3px var(--link); }
     .wiki-h2 { font-size: 20px; margin: 16px 0 6px; }
     .wiki-h3 { font-size: 15px; font-weight: 700; margin: 12px 0 4px; }
@@ -130,7 +130,7 @@
 
   // Copies what the script found on the page, to help fix layout problems
   GM_registerMenuCommand('Copy layout report', () => {
-    const lines = ['Version 1.13 on ' + location.pathname];
+    const lines = ['Version 1.14 on ' + location.pathname];
     for (const spot of SPOTS) {
       const videos = [...document.querySelectorAll(spot)];
       const cards = videos.map(v => v.querySelector(':scope > .wiki-card')).filter(Boolean);
@@ -145,6 +145,9 @@
         if (parent.closest('.wiki-card')) continue;
         lines.push(`  "${node.data.trim()}" in ${parent.localName}.${parent.getAttribute('class') || ''}`);
       }
+      const guesses = cards.filter(c => c.querySelector('.wiki-guess'));
+      const underlined = guesses.filter(c => c.querySelector('.wiki-hit'));
+      lines.push(`  guessed cards ${guesses.length}, with underlines ${underlined.length}`);
       if (cards[0]) lines.push('  channel shown: ' + (cards[0].dataset.channel || '(none)'));
     }
     // Videos on the home page or sidebar that the script did not replace
