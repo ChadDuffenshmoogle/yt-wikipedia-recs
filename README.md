@@ -4,11 +4,18 @@ A Tampermonkey script that turns desktop YouTube recommendations into relevant W
 
 Recommended videos on the home page and in the video page sidebar become Wikipedia previews with a title, picture and summary. Search, subscriptions and channel pages stay the same.
 
-## Install
+## Setup
 
-1. Install [Tampermonkey](https://www.tampermonkey.net/) in a desktop browser.
-2. Open [the script](https://github.com/ChadDuffenshmoogle/yt-wikipedia-recs/raw/main/youtube-to-wikipedia.user.js) and click **Install**.
-3. Refresh YouTube.
+[Tampermonkey](https://www.tampermonkey.net/) is a free browser add-on that runs small programs, called scripts, on websites. This project is one of those scripts. No coding is needed.
+
+1. **Add Tampermonkey to your browser.** Go to [tampermonkey.net](https://www.tampermonkey.net/), pick your browser, and install it from the store page that opens.
+2. **Let it run scripts (Chrome, Edge and similar browsers).** Right-click the Tampermonkey icon near the address bar, choose **Manage extension**, and turn on **Allow User Scripts**. If the icon is missing, click the puzzle piece first. If there is no such switch, open `chrome://extensions` or `edge://extensions` and turn on **Developer mode** instead. Firefox users can skip this step.
+3. **Add this script.** [Click here to open it](https://github.com/ChadDuffenshmoogle/yt-wikipedia-recs/raw/main/youtube-to-wikipedia.user.js). Tampermonkey shows an install page; click **Install**.
+4. **Open or refresh [YouTube](https://www.youtube.com/).** The recommended videos should turn into Wikipedia previews. If Tampermonkey asks to connect to Wikipedia, allow it.
+
+**Nothing changed?** Restart the browser, then click the Tampermonkey icon on YouTube and check that "YouTube to Wikipedia" is listed and switched on.
+
+**To turn it off,** click the Tampermonkey icon and switch the script off, then refresh YouTube.
 
 ## Good to know
 
