@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.19
+// @version      1.20
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -159,7 +159,12 @@
     lines.push('Shorts card sizes: ' + countEach(pairs.filter(p => isShort(p.video)).map(p => boxSize(p.card))));
     lines.push('not looked up yet: ' + cards.filter(c => c.dataset.state === 'waiting').length);
     lines.push('with picture: ' + cards.filter(c => c.querySelector('.wiki-figure')).length);
-    lines.push('with caption: ' + cards.filter(c => c.querySelector('.wiki-caption')).length);
+    const figures = cards.map(c => c.querySelector('.wiki-figure')).filter(Boolean);
+    lines.push('captions: ' + countEach(figures.map(f => f.dataset.note || 'still loading')));
+    for (const f of figures) {
+      const caption = f.querySelector('.wiki-caption');
+      if (caption) lines.push(`  ${f.closest('.wiki-card').wikiArticle}: ${caption.textContent}`);
+    }
     lines.push('full article loaded: ' + cards.filter(c => c.wikiLoaded).length);
 
     const guesses = cards.filter(c => c.querySelector('.wiki-guess'));
@@ -207,7 +212,104 @@
     return [...new Set(missed)];
   }
 
-  GM_registerMenuCommand(`Copy full report (v${VERSION})`, () => {
+  // Tries every feature on the cards now on the page
+  async function runChecks() {
+    const checks = [];
+    // "problems" is a list; an empty list means the check passed
+    const check = (name, tested, problems) => checks.push({
+      name, tested, problems, result: problems.length ? 'FAIL' : tested ? 'PASS' : 'SKIP',
+    });
+    const cards = [...document.querySelectorAll('.wiki-card')].filter(c => c.offsetWidth);
+    const label = card => card.dataset.search;
+    const part = (card, name) => card.querySelector('.' + name);
+    const isShort = card => !!card.parentElement.querySelector('a[href*="/shorts/"]');
+    const found = cards.filter(c => c.wikiArticle);
+    const guesses = cards.filter(c => part(c, 'wiki-guess'));
+    const figures = found.map(c => part(c, 'wiki-figure')).filter(Boolean);
+    const shorts = cards.filter(isShort);
+    const regular = cards.filter(c => !isShort(c));
+
+    check('videos are replaced', cards.length, describeMissed().filter(m => !m.startsWith('[ad]')));
+    check('Wikipedia answers', results.size,
+      [...results].filter(([, m]) => m.how === 'failed').map(([title, m]) => `${title}: ${m.details}`));
+    check('cards link to Wikipedia', found.length,
+      found.filter(c => !c.href.startsWith('https://en.wikipedia.org/')).map(label));
+
+    const sizes = list => list.map(c => part(c, 'wiki-box').getBoundingClientRect());
+    const uneven = list => {
+      const all = sizes(list);
+      const spread = key => Math.max(...all.map(b => b[key])) - Math.min(...all.map(b => b[key]));
+      return list.length && (spread('width') > 4 || spread('height') > 4)
+        ? ['sizes: ' + countEach(all.map(b => `${Math.round(b.width)}x${Math.round(b.height)}`))] : [];
+    };
+    check('regular cards are one size', regular.length, uneven(regular));
+    check('Shorts match regular cards', shorts.length && regular.length,
+      shorts.length && regular.length ? uneven(cards) : []);
+
+    check('video title is above each card', cards.length,
+      cards.filter(c => part(c, 'wiki-video-title')?.textContent !== c.dataset.search).map(label));
+    check('channel name on regular videos', regular.length, regular.filter(c => !c.dataset.channel).map(label));
+    check('channel name has no views or age', cards.filter(c => c.dataset.channel).length,
+      cards.filter(c => /\d\s*[kmb]?\s*(views|watching)|\d+\s*\w+ ago/i.test(c.dataset.channel)).map(c => c.dataset.channel));
+    check('article names are not cut off', found.length,
+      found.filter(c => part(c, 'wiki-name').scrollWidth > part(c, 'wiki-name').clientWidth + 1).map(c => c.wikiArticle));
+
+    check('"?" is in the top right corner', guesses.length, guesses.filter(c => {
+      if (part(c, 'wiki-page').scrollTop) return false;
+      const box = part(c, 'wiki-box').getBoundingClientRect();
+      const icon = part(c, 'wiki-guess').getBoundingClientRect();
+      return box.right - icon.right > 50 || icon.top - box.top > 40;
+    }).map(label));
+    check('"?" has hover text', guesses.length,
+      guesses.filter(c => !part(c, 'wiki-guess').title.startsWith('Guessed from: ')).map(label));
+    const hits = guesses.filter(c => !c.matches(':hover')).map(c => part(c, 'wiki-hit')).filter(Boolean);
+    check('underlines are hidden until hover', hits.length,
+      [...new Set(hits.map(h => getComputedStyle(h).textDecorationColor))]
+        .filter(color => !/[,/]\s*0\)$|^transparent$/.test(color)));
+
+    check('pictures load', figures.length,
+      figures.map(f => f.querySelector('img')).filter(i => i.complete && !i.naturalWidth).map(i => i.src));
+    check('captions work', figures.filter(f => f.dataset.note).length,
+      figures.filter(f => f.dataset.note?.startsWith('failed')).map(f => f.dataset.note));
+
+    // Open one card for real, scroll it, then put it back
+    const sample = found.find(c => !c.matches(':hover'));
+    const scrollProblems = [];
+    if (sample) {
+      const inside = part(sample, 'wiki-page');
+      const before = part(sample, 'wiki-text').textContent.length;
+      const wasLoaded = sample.wikiLoaded;
+      await loadFullArticle(sample);
+      if (!sample.wikiLoaded) scrollProblems.push('full article did not load');
+      else if (!wasLoaded && part(sample, 'wiki-text').textContent.length < before) scrollProblems.push('full article is shorter than the summary');
+      const oldTop = inside.scrollTop;
+      sample.classList.add('wiki-open');
+      if (inside.scrollHeight > inside.clientHeight) {
+        inside.scrollTop = oldTop + 40;
+        if (inside.scrollTop === oldTop) scrollProblems.push('card did not scroll');
+      }
+      inside.scrollTop = oldTop;
+      sample.classList.remove('wiki-open');
+      if (scrollProblems.length) scrollProblems.push('tested on: ' + sample.wikiArticle);
+    }
+    check('full article loads and scrolls', sample ? 1 : 0, scrollProblems);
+    check('scrolling choice is saved', 1,
+      GM_getValue('cardScrolling', true) === scrollOn ? [] : ['saved choice differs, maybe changed in another tab']);
+
+    const endGrids = [...document.querySelectorAll('.ytp-endscreen-content, .ytp-fullscreen-grid')];
+    check('end-of-video grid is hidden', endGrids.length,
+      endGrids.filter(g => getComputedStyle(g).display !== 'none').map(g => g.className));
+    return checks;
+  }
+
+  GM_registerMenuCommand(`Copy full report (v${VERSION})`, async () => {
+    let checks;
+    try {
+      checks = await runChecks();
+    } catch (e) {
+      checks = [{ name: 'the checks themselves', tested: 0, problems: [String(e)], result: 'FAIL' }];
+    }
+    const totals = countEach(checks.map(c => c.result));
     const matches = [...results].map(([title, result]) => ({ title, ...result }));
     const lines = [
       `YouTube to Wikipedia v${VERSION}`,
@@ -216,6 +318,14 @@
       `dark mode: ${document.documentElement.hasAttribute('dark') ? 'yes' : 'no'}`,
       `card scrolling: ${scrollOn ? 'on' : 'off'}`,
       `lookups running: ${running}, in line: ${waiting.length}`,
+      '',
+      `=== CHECKS (${totals}) ===`,
+      ...checks.flatMap(c => [
+        `${c.result}  ${c.name} (tested ${c.tested})`,
+        ...c.problems.slice(0, 10).map(p => '      ' + p),
+        ...(c.problems.length > 10 ? [`      and ${c.problems.length - 10} more`] : []),
+      ]),
+      'Check by eye: underlines appear when the mouse is on the "?"',
       '',
       `=== MATCHES (${matches.length}) ===`,
       'totals: ' + countEach(matches.map(m => m.how)),
@@ -228,7 +338,7 @@
       ...describeMissed(),
     ];
     GM_setClipboard(lines.join('\n'), 'text');
-    alert(`Copied the full report (v${VERSION}, ${matches.length} matches).`);
+    alert(`Copied the full report (v${VERSION}).\nChecks: ${totals}`);
   });
 
   // ---------- Menu switch: scrolling inside cards ----------
@@ -382,14 +492,20 @@
       const pictures = [...code.matchAll(/href="[^"]*\/File:([^"]+)"/g)]
         .map(m => ({ at: m.index, name: decodeURIComponent(toPlainText(m[1])) }));
       const start = pictures.find(p => p.name === wanted);
-      if (!start) return '';
+      if (!start) {
+        page.captionNote = 'picture not in the intro';
+        return '';
+      }
       // Stop at the next picture, so its caption is not used by mistake
       const next = pictures.find(p => p.at > start.at && p.name !== wanted);
       const caption = code.slice(start.at, next?.at).match(
         /<figcaption[^>]*>([\s\S]*?)<\/figcaption>|<div[^>]*class="[^"]*(?:infobox-caption|thumbcaption)[^"]*"[^>]*>([\s\S]*?)<\/div>/
       );
-      return caption ? toPlainText(caption[1] ?? caption[2]) : '';
+      const text = caption ? toPlainText(caption[1] ?? caption[2]) : '';
+      page.captionNote = text ? 'shown' : 'none on Wikipedia';
+      return text;
     } catch (e) {
+      page.captionNote = 'failed: ' + (e instanceof Error ? e.message : 'connection problem or timeout');
       return ''; // A missing caption should never break the card
     }
   }
@@ -590,6 +706,7 @@
       page.caption ??= getCaption(page);
       page.caption.then(caption => {
         if (caption) addDiv(figure, 'wiki-caption', caption);
+        figure.dataset.note = page.captionNote;
       });
     }
     addDiv(inside, 'wiki-text', text, roots);
