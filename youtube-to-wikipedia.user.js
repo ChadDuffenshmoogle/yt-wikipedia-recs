@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.18
+// @version      1.19
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -116,11 +116,13 @@
     .wiki-page:has(.wiki-guess:hover) .wiki-hit { text-decoration-color: currentColor; }
     .wiki-h2 { font-size: 20px; margin: 16px 0 6px; }
     .wiki-h3 { font-size: 15px; font-weight: 700; margin: 12px 0 4px; }
-    .wiki-card img {
-      float: right; box-sizing: border-box; width: 42%; max-height: 180px;
-      margin: 10px 0 8px 12px; padding: 4px; object-fit: contain;
+    .wiki-figure {
+      float: right; box-sizing: border-box; width: 42%;
+      margin: 10px 0 8px 12px; padding: 4px;
       background: var(--box); border: 1px solid var(--box-line);
     }
+    .wiki-figure img { display: block; width: 100%; max-height: 170px; object-fit: contain; }
+    .wiki-caption { padding: 5px 2px 1px; font-size: 12px; line-height: 1.4; overflow-wrap: break-word; }
     .wiki-text { font-size: 14px; line-height: 1.6; margin-top: 8px; }
     .wiki-p { margin-bottom: 8px; }
   `);
@@ -156,7 +158,8 @@
     lines.push('regular card sizes: ' + countEach(pairs.filter(p => !isShort(p.video)).map(p => boxSize(p.card))));
     lines.push('Shorts card sizes: ' + countEach(pairs.filter(p => isShort(p.video)).map(p => boxSize(p.card))));
     lines.push('not looked up yet: ' + cards.filter(c => c.dataset.state === 'waiting').length);
-    lines.push('with picture: ' + cards.filter(c => c.querySelector('img')).length);
+    lines.push('with picture: ' + cards.filter(c => c.querySelector('.wiki-figure')).length);
+    lines.push('with caption: ' + cards.filter(c => c.querySelector('.wiki-caption')).length);
     lines.push('full article loaded: ' + cards.filter(c => c.wikiLoaded).length);
 
     const guesses = cards.filter(c => c.querySelector('.wiki-guess'));
@@ -298,7 +301,8 @@
         onload: r => {
           try {
             if (r.status !== 200) throw new Error('Wikipedia error ' + r.status);
-            resolve(JSON.parse(r.responseText).query || {});
+            const data = JSON.parse(r.responseText);
+            resolve(data.query || data.parse || {});
           } catch (e) { reject(e); }
         },
         onerror: reject,
@@ -313,7 +317,7 @@
       ...options,
       prop: 'extracts|pageimages|info', inprop: 'url',
       exintro: '1', explaintext: '1', exsentences: '6', exlimit: 'max',
-      piprop: 'thumbnail', pithumbsize: '500',
+      piprop: 'thumbnail|name', pithumbsize: '500',
     });
     return answer.pages || [];
   }
@@ -350,6 +354,44 @@
       ? `kept #1 of ${pages.length}`
       : `picked #${best + 1} of ${pages.length} over "${pages[0].title}"`;
     return page;
+  }
+
+  // Turn a piece of Wikipedia's page code into plain text
+  function toPlainText(code) {
+    const symbols = { amp: '&', lt: '<', gt: '>', quot: '"', nbsp: ' ' };
+    return code
+      .replace(/<style[\s\S]*?<\/style>|<sup[^>]*class="[^"]*reference[\s\S]*?<\/sup>/g, '')
+      .replace(/<br[^>]*>/g, ' ')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&#x([\da-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+      .replace(/&(amp|lt|gt|quot|nbsp);/g, (_, name) => symbols[name])
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Find the caption under the article's main picture; gives '' if there is none
+  async function getCaption(page) {
+    try {
+      const answer = await askWikipedia({
+        action: 'parse', page: page.title, section: '0',
+        prop: 'text', disablelimitreport: '1', disableeditsection: '1',
+      });
+      const code = answer.text || '';
+      const wanted = page.pageimage.replace(/ /g, '_');
+      const pictures = [...code.matchAll(/href="[^"]*\/File:([^"]+)"/g)]
+        .map(m => ({ at: m.index, name: decodeURIComponent(toPlainText(m[1])) }));
+      const start = pictures.find(p => p.name === wanted);
+      if (!start) return '';
+      // Stop at the next picture, so its caption is not used by mistake
+      const next = pictures.find(p => p.at > start.at && p.name !== wanted);
+      const caption = code.slice(start.at, next?.at).match(
+        /<figcaption[^>]*>([\s\S]*?)<\/figcaption>|<div[^>]*class="[^"]*(?:infobox-caption|thumbcaption)[^"]*"[^>]*>([\s\S]*?)<\/div>/
+      );
+      return caption ? toPlainText(caption[1] ?? caption[2]) : '';
+    } catch (e) {
+      return ''; // A missing caption should never break the card
+    }
   }
 
   // Look for an article whose name appears word for word in the video title
@@ -537,10 +579,18 @@
     }
     // The picture goes before the text so the text wraps around it
     if (page?.thumbnail) {
+      const figure = document.createElement('div');
+      figure.className = 'wiki-figure';
       const img = document.createElement('img');
       img.src = page.thumbnail.source;
       img.alt = '';
-      inside.append(img);
+      figure.append(img);
+      inside.append(figure);
+      // The caption arrives a moment later, so the card does not wait for it
+      page.caption ??= getCaption(page);
+      page.caption.then(caption => {
+        if (caption) addDiv(figure, 'wiki-caption', caption);
+      });
     }
     addDiv(inside, 'wiki-text', text, roots);
     box.append(inside);
