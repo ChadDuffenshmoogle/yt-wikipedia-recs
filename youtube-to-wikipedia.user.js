@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.12
+// @version      1.13
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -55,13 +55,13 @@
     }
     .ytp-endscreen-content, .ytp-fullscreen-grid { display: none !important; }
     .wiki-card {
-      --paper: #fff; --ink: #202122; --line: #a2a9b1; --box: #f8f9fa; --box-line: #c8ccd1;
+      --paper: #fff; --ink: #202122; --line: #a2a9b1; --box: #f8f9fa; --box-line: #c8ccd1; --link: #36c;
       display: block; width: 100%; margin-bottom: 16px;
       text-decoration: none !important; font-family: Arial, Helvetica, sans-serif;
     }
     /* Wikipedia's dark colors, used when YouTube is in dark mode */
     html[dark] .wiki-card {
-      --paper: #101418; --ink: #eaecf0; --line: #54595d; --box: #202122; --box-line: #54595d;
+      --paper: #101418; --ink: #eaecf0; --line: #54595d; --box: #202122; --box-line: #54595d; --link: #88a3e8;
     }
     /* The original video title and channel name, above the box */
     .wiki-video {
@@ -100,6 +100,9 @@
       font: 700 11px/14px Arial, Helvetica, sans-serif; text-align: center;
       opacity: .65;
     }
+    /* Words from the video title found in a guessed article */
+    .wiki-hit { text-decoration: underline 1px var(--box-line); text-underline-offset: 3px; }
+    .wiki-page:has(.wiki-guess:hover) .wiki-hit { text-decoration: underline 3px var(--link); }
     .wiki-h2 { font-size: 20px; margin: 16px 0 6px; }
     .wiki-h3 { font-size: 15px; font-weight: 700; margin: 12px 0 4px; }
     .wiki-card img {
@@ -127,7 +130,7 @@
 
   // Copies what the script found on the page, to help fix layout problems
   GM_registerMenuCommand('Copy layout report', () => {
-    const lines = ['Version 1.12 on ' + location.pathname];
+    const lines = ['Version 1.13 on ' + location.pathname];
     for (const spot of SPOTS) {
       const videos = [...document.querySelectorAll(spot)];
       const cards = videos.map(v => v.querySelector(':scope > .wiki-card')).filter(Boolean);
@@ -307,7 +310,7 @@
     if (!page && words.length > 1) page = await searchArticle(words.join(' OR '));
     if (page) {
       page.isGuess = !isNamedIn(page.title, title);
-      page.tried = 'Guessed from: ' + words.join(', ');
+      page.words = words;
     }
     return page;
   }
@@ -346,10 +349,31 @@
 
   // ---------- Drawing the preview ----------
 
-  function addDiv(parent, className, text) {
+  // Shorten a word so that "letters" and "letter" count as the same word
+  function getRoot(word) {
+    const root = word.toLowerCase().replace(/s$/, '').replace(/(ing|ed|e)$/, '');
+    return root.length > 2 ? root : word.toLowerCase();
+  }
+
+  // "roots" is only given for guessed articles; those words get underlined
+  function addDiv(parent, className, text, roots) {
     const div = document.createElement('div');
     div.className = className;
-    div.textContent = text;
+    if (roots) {
+      for (const piece of text.split(/([\p{L}\p{N}]+)/u)) {
+        if (piece && roots.has(getRoot(piece))) {
+          const hit = document.createElement('span');
+          hit.className = 'wiki-hit';
+          hit.textContent = piece;
+          div.append(hit);
+        } else {
+          div.append(piece);
+        }
+      }
+      div.normalize();
+    } else {
+      div.textContent = text;
+    }
     parent.append(div);
   }
 
@@ -400,12 +424,14 @@
     box.className = 'wiki-box';
     const inside = document.createElement('div');
     inside.className = 'wiki-page';
-    addDiv(inside, 'wiki-name', name);
+    const roots = page?.isGuess ? new Set(page.words.map(getRoot)) : null;
+    card.wikiRoots = roots;
+    addDiv(inside, 'wiki-name', name, roots);
     if (page?.isGuess) {
       const icon = document.createElement('span');
       icon.className = 'wiki-guess';
       icon.textContent = '?';
-      icon.title = page.tried;
+      icon.title = 'Guessed from: ' + page.words.join(', ');
       // Placed before the name so the name wraps around it
       inside.querySelector('.wiki-name').prepend(icon);
     }
@@ -416,7 +442,7 @@
       img.alt = '';
       inside.append(img);
     }
-    addDiv(inside, 'wiki-text', text);
+    addDiv(inside, 'wiki-text', text, roots);
     box.append(inside);
     card.append(box);
     if (page) {
@@ -450,9 +476,9 @@
           headings.push({ level, text: heading[2] });
           continue;
         }
-        for (const h of headings) addDiv(full, h.level === 2 ? 'wiki-h2' : 'wiki-h3', h.text);
+        for (const h of headings) addDiv(full, h.level === 2 ? 'wiki-h2' : 'wiki-h3', h.text, card.wikiRoots);
         headings = [];
-        addDiv(full, 'wiki-p', text);
+        addDiv(full, 'wiki-p', text, card.wikiRoots);
       }
       card.querySelector('.wiki-text').replaceChildren(...full.childNodes);
     } catch (e) {
