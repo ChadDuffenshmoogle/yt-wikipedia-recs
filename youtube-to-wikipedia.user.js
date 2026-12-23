@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.16
+// @version      1.17
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -108,9 +108,9 @@
       opacity: .65;
     }
     /* Words from the video title found in a guessed article */
-    /* 30% opacity normally, 100% while the mouse is on the "?" */
+    /* Invisible normally, fully visible while the mouse is on the "?" */
     .wiki-hit {
-      text-decoration: underline 2px color-mix(in srgb, currentColor 30%, transparent);
+      text-decoration: underline 2px transparent;
       text-underline-offset: 3px;
     }
     .wiki-page:has(.wiki-guess:hover) .wiki-hit { text-decoration-color: currentColor; }
