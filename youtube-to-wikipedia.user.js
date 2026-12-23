@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube to Wikipedia
 // @namespace    yt-to-wiki
-// @version      1.17
+// @version      1.18
 // @description  Replaces recommended YouTube videos with Wikipedia previews
 // @match        https://www.youtube.com/*
 // @noframes
@@ -34,7 +34,7 @@
     'i my me we our you your he she it its they this that these those how why what when who where ' +
     'do does did can will just so very really actually most best worst every ever never not no ' +
     'video official full episode ep part vs ft feat hd 4k live new shorts tutorial explained ' +
-    'reaction review vlog trailer music lyrics audio').split(' '));
+    'reaction review vlog trailer music lyrics audio now everything original').split(' '));
 
   GM_addStyle(`
     [data-wiki-title] > :not(.wiki-card) { display: none !important; }
@@ -307,21 +307,49 @@
     });
   }
 
-  // Get the image, title and summary of one article
-  async function getPreview(options) {
+  // Get the image, title and summary of each article found
+  async function getPreviews(options) {
     const answer = await askWikipedia({
       ...options,
       prop: 'extracts|pageimages|info', inprop: 'url',
-      exintro: '1', explaintext: '1', exsentences: '6',
+      exintro: '1', explaintext: '1', exsentences: '6', exlimit: 'max',
       piprop: 'thumbnail', pithumbsize: '500',
     });
-    return answer.pages?.[0] || null;
+    return answer.pages || [];
   }
 
-  function searchArticle(search) {
-    return getPreview({
-      generator: 'search', gsrsearch: search, gsrlimit: '1', gsrnamespace: '0',
+  // Ask Wikipedia for 10 articles, then pick the one closest to the video title
+  async function searchArticle(search, title) {
+    const pages = await getPreviews({
+      generator: 'search', gsrsearch: search, gsrlimit: '10', gsrnamespace: '0',
     });
+    if (!pages.length) return null;
+    pages.sort((a, b) => a.index - b.index); // Wikipedia's own order
+
+    const getRoots = text => new Set(
+      (text.match(/[\p{L}\p{N}]+/gu) || []).filter(w => !SKIP.has(w.toLowerCase())).map(getRoot)
+    );
+    const clues = [...new Set(getKeywords(title).map(getRoot))];
+    const titleRoots = getRoots(title);
+    const getScore = (page, position) => {
+      const name = page.title.replace(/\([^)]*\)/g, ' ');
+      const nameRoots = [...getRoots(name)];
+      const allRoots = getRoots(name + ' ' + (page.extract || ''));
+      // How many of the video's words are in the article name or summary (0 to 1)
+      const cluesFound = clues.filter(c => allRoots.has(c)).length / clues.length;
+      // How much of the article name is in the video title (0 to 1)
+      const nameFound = nameRoots.length
+        ? nameRoots.filter(n => titleRoots.has(n)).length / nameRoots.length : 0;
+      // Later results lose a little, because Wikipedia ranked them lower
+      return cluesFound + nameFound - position * 0.05;
+    };
+    const scores = pages.map(getScore);
+    const best = scores.indexOf(Math.max(...scores));
+    const page = pages[best];
+    page.pick = best === 0
+      ? `kept #1 of ${pages.length}`
+      : `picked #${best + 1} of ${pages.length} over "${pages[0].title}"`;
+    return page;
   }
 
   // Look for an article whose name appears word for word in the video title
@@ -364,18 +392,18 @@
     // Best clue: a full name such as "Mark Rober" or "Mario Kart 8"
     const name = await findExactName(title);
     if (name) {
-      const page = await getPreview({ titles: name });
+      const [page] = await getPreviews({ titles: name });
       if (page) page.how = 'exact name';
-      return page;
+      return page || null;
     }
 
     const words = getKeywords(title);
     if (!words.length) return null;
     // Short titles: try to match every word first
     let page = null;
-    if (words.length <= 4) page = await searchArticle(words.join(' '));
+    if (words.length <= 4) page = await searchArticle(words.join(' '), title);
     // Otherwise: accept the best article matching any of the words
-    if (!page && words.length > 1) page = await searchArticle(words.join(' OR '));
+    if (!page && words.length > 1) page = await searchArticle(words.join(' OR '), title);
     if (page) {
       page.isGuess = !isNamedIn(page.title, title);
       page.how = page.isGuess ? 'guess' : 'search';
@@ -396,7 +424,7 @@
       saved.set(title, answer);
       answer.then(
         page => results.set(title, page
-          ? { article: page.title, how: page.how, details: page.words?.join(', ') }
+          ? { article: page.title, how: page.how, details: page.words && `${page.words.join(', ')}; ${page.pick}` }
           : { article: 'none', how: 'no match' }),
         error => {
           saved.delete(title);
