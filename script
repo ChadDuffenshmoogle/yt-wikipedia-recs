@@ -1,0 +1,490 @@
+// ==UserScript==
+// @name         YouTube to Wikipedia
+// @namespace    yt-to-wiki
+// @version      1.9
+// @description  Replaces recommended YouTube videos with Wikipedia previews
+// @match        https://www.youtube.com/*
+// @noframes
+// @grant        GM_xmlhttpRequest
+// @grant        GM_addStyle
+// @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
+// @connect      en.wikipedia.org
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // Where recommended videos appear: the home page and the watch page sidebar
+  const SPOTS = [
+    'ytd-browse[page-subtype="home"] ytd-rich-item-renderer',
+    'ytd-watch-next-secondary-results-renderer yt-lockup-view-model',
+    'ytd-watch-next-secondary-results-renderer ytd-compact-video-renderer',
+    // Shorts in the sidebar (new and old YouTube layouts)
+    'ytd-watch-next-secondary-results-renderer ytm-shorts-lockup-view-model',
+    'ytd-watch-next-secondary-results-renderer ytd-reel-item-renderer',
+  ];
+
+  // Words that do not help find an article
+  const SKIP = new Set(('a an the and or but of to in on at for with from by is are was were be been ' +
+    'i my me we our you your he she it its they this that these those how why what when who where ' +
+    'do does did can will just so very really actually most best worst every ever never not no ' +
+    'video official full episode ep part vs ft feat hd 4k live new shorts tutorial explained ' +
+    'reaction review vlog trailer music lyrics audio').split(' '));
+
+  GM_addStyle(`
+    [data-wiki-title] > :not(.wiki-card) { display: none !important; }
+    yt-lockup-view-model[data-wiki-title] { display: block !important; }
+    /* Shorts are narrow, so widen them enough to read an article */
+    ytm-shorts-lockup-view-model[data-wiki-title],
+    ytm-shorts-lockup-view-model-v2:has([data-wiki-title]),
+    ytd-reel-item-renderer[data-wiki-title] {
+      display: block !important; flex: none !important;
+      width: 300px !important; max-width: none !important; height: auto !important;
+    }
+    .ytp-endscreen-content, .ytp-fullscreen-grid { display: none !important; }
+    .wiki-card {
+      --paper: #fff; --ink: #202122; --line: #a2a9b1; --box: #f8f9fa; --box-line: #c8ccd1;
+      display: block; width: 100%; margin-bottom: 16px;
+      text-decoration: none !important; font-family: Arial, Helvetica, sans-serif;
+    }
+    /* Wikipedia's dark colors, used when YouTube is in dark mode */
+    html[dark] .wiki-card {
+      --paper: #101418; --ink: #eaecf0; --line: #54595d; --box: #202122; --box-line: #54595d;
+    }
+    /* The original video title and channel name, above the box */
+    .wiki-video {
+      display: flex; gap: 4px; margin-bottom: 5px; font-size: 12px; line-height: 1.4; font-style: italic;
+      color: var(--yt-spec-text-secondary, #888); white-space: nowrap;
+    }
+    .wiki-video > div { overflow: hidden; text-overflow: ellipsis; }
+    /* A long title is cut before the channel name is */
+    .wiki-channel { flex: none; max-width: 45%; }
+    .wiki-box {
+      position: relative; box-sizing: border-box; height: 280px; overflow: hidden;
+      background: var(--paper); color: var(--ink);
+      border: 1px solid var(--box-line); border-radius: 2px;
+    }
+    .wiki-card:hover .wiki-box { border-color: #36c; }
+    /* Fades out the text at the bottom edge */
+    .wiki-box::after {
+      content: ''; position: absolute; left: 0; right: 14px; bottom: 0; height: 32px;
+      background: linear-gradient(transparent, var(--paper)); pointer-events: none;
+    }
+    .wiki-page {
+      box-sizing: border-box; height: 100%; padding: 14px 8px 28px 16px;
+      overflow: hidden; scrollbar-width: thin; scrollbar-gutter: stable;
+    }
+    .wiki-open .wiki-page { overflow-y: auto; }
+    .wiki-name, .wiki-h2 {
+      font-family: 'Linux Libertine', Georgia, Times, 'Source Serif 4', serif;
+      font-weight: 400; line-height: 1.25;
+      padding-bottom: 3px; border-bottom: 1px solid var(--line);
+    }
+    .wiki-name { font-size: 24px; overflow-wrap: break-word; }
+    /* Small "?" circle after the name of a guessed article */
+    .wiki-guess {
+      display: inline-block; box-sizing: border-box; width: 16px; height: 16px;
+      margin-left: 7px; border: 1px solid currentColor; border-radius: 50%;
+      font: 700 11px/14px Arial, Helvetica, sans-serif; text-align: center;
+      vertical-align: middle; opacity: .65;
+    }
+    .wiki-h2 { font-size: 20px; margin: 16px 0 6px; }
+    .wiki-h3 { font-size: 15px; font-weight: 700; margin: 12px 0 4px; }
+    .wiki-card img {
+      float: right; box-sizing: border-box; width: 42%; max-height: 180px;
+      margin: 10px 0 8px 12px; padding: 4px; object-fit: contain;
+      background: var(--box); border: 1px solid var(--box-line);
+    }
+    .wiki-text { font-size: 14px; line-height: 1.6; margin-top: 8px; }
+    .wiki-p { margin-bottom: 8px; }
+  `);
+
+  // ---------- Test results: remembers each match so it can be copied ----------
+
+  const results = new Map();
+
+  GM_registerMenuCommand('Copy test results', () => {
+    if (!results.size) {
+      alert('No results yet. Scroll through some videos first.');
+      return;
+    }
+    const lines = [...results].map(([title, article]) => `${title} => ${article}`);
+    GM_setClipboard(lines.join('\n'), 'text');
+    alert(`Copied ${lines.length} results.`);
+  });
+
+  // Copies what the script found on the page, to help fix layout problems
+  GM_registerMenuCommand('Copy layout report', () => {
+    const lines = ['Version 1.9 on ' + location.pathname];
+    for (const spot of SPOTS) {
+      const videos = [...document.querySelectorAll(spot)];
+      const cards = videos.map(v => v.querySelector(':scope > .wiki-card')).filter(Boolean);
+      const noChannel = cards.filter(c => !c.dataset.channel).length;
+      lines.push('', spot, `found ${videos.length}, replaced ${cards.length}, no channel ${noChannel}`);
+      if (!videos.length) continue;
+      // Show how YouTube labels each piece of text in one example video
+      for (const node of getTexts(videos[0])) {
+        const parent = node.parentElement;
+        if (parent.closest('.wiki-card')) continue;
+        lines.push(`  "${node.data.trim()}" in ${parent.localName}.${parent.getAttribute('class') || ''}`);
+      }
+      if (cards[0]) lines.push('  channel shown: ' + (cards[0].dataset.channel || '(none)'));
+    }
+    // Videos on the home page or sidebar that the script did not replace
+    const missed = new Set();
+    for (const area of ['ytd-browse[page-subtype="home"]', 'ytd-watch-next-secondary-results-renderer']) {
+      for (const link of document.querySelectorAll(`${area} a[href*="/watch?v="], ${area} a[href*="/shorts/"]`)) {
+        if (link.closest('[data-wiki-title]')) continue;
+        const path = [];
+        for (let el = link.parentElement; el && path.length < 4; el = el.parentElement) {
+          if (el.localName.includes('-')) path.push(el.localName);
+        }
+        missed.add(path.join(' < '));
+      }
+    }
+    lines.push('', 'Not replaced:', ...(missed.size ? missed : ['none']));
+    GM_setClipboard(lines.join('\n'), 'text');
+    alert('Copied the layout report.');
+  });
+
+  // ---------- Finding the article ----------
+
+  function getKeywords(title) {
+    const words = title
+      .toLowerCase()
+      .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+      .replace(/['’]s\b/g, '')
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim()
+      .split(' ')
+      .filter(w => w.length > 1);
+    const useful = words.filter(w => !SKIP.has(w));
+    return [...new Set(useful.length ? useful : words)].slice(0, 8);
+  }
+
+  // Groups of 2 to 4 neighboring words that could be a name, longest first
+  function getPhrases(title) {
+    const clean = text => text
+      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+      .replace(/['’]s$/i, '');
+    const phrases = [];
+    for (const part of title.split(/[|()[\]{}<>#【】"“”—]|\s[-–]+\s/)) {
+      const words = part.trim().split(/\s+/);
+      for (let start = 0; start < words.length; start++) {
+        for (let size = 2; size <= 4 && start + size <= words.length; size++) {
+          const first = clean(words[start]).toLowerCase();
+          const last = clean(words[start + size - 1]).toLowerCase();
+          // "New" may start a name, such as New York City
+          if (!first || !last || SKIP.has(last) || (SKIP.has(first) && first !== 'new')) continue;
+          phrases.push({ size, text: clean(words.slice(start, start + size).join(' ')) });
+        }
+      }
+    }
+    // Longest first; for equal lengths, phrases starting with a number go last
+    const startsWithNumber = p => /^\p{N}/u.test(p.text);
+    return phrases
+      .sort((a, b) => b.size - a.size || startsWithNumber(a) - startsWithNumber(b))
+      .map(p => p.text);
+  }
+
+  function askWikipedia(options) {
+    const url = 'https://en.wikipedia.org/w/api.php?' + new URLSearchParams({
+      action: 'query', format: 'json', formatversion: '2', ...options,
+    });
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, anonymous: true, timeout: 15000,
+        onload: r => {
+          try {
+            if (r.status !== 200) throw new Error('Wikipedia error ' + r.status);
+            resolve(JSON.parse(r.responseText).query || {});
+          } catch (e) { reject(e); }
+        },
+        onerror: reject,
+        ontimeout: reject,
+      });
+    });
+  }
+
+  // Get the image, title and summary of one article
+  async function getPreview(options) {
+    const answer = await askWikipedia({
+      ...options,
+      prop: 'extracts|pageimages|info', inprop: 'url',
+      exintro: '1', explaintext: '1', exsentences: '6',
+      piprop: 'thumbnail', pithumbsize: '500',
+    });
+    return answer.pages?.[0] || null;
+  }
+
+  function searchArticle(search) {
+    return getPreview({
+      generator: 'search', gsrsearch: search, gsrlimit: '1', gsrnamespace: '0',
+    });
+  }
+
+  // Look for an article whose name appears word for word in the video title
+  async function findExactName(title) {
+    const phrases = getPhrases(title);
+    if (!phrases.length) return null;
+    // Wikipedia accepts up to 50 names per request
+    const names = [...new Set([...phrases, ...phrases.map(p => p.toLowerCase())])].slice(0, 50);
+    const answer = await askWikipedia({
+      titles: names.join('|'), redirects: '1',
+      prop: 'pageprops', ppprop: 'disambiguation',
+    });
+    // Wikipedia may forward a name to another one, such as a nickname to a full name
+    const forward = new Map(
+      [...(answer.normalized || []), ...(answer.redirects || [])].map(x => [x.from, x.to])
+    );
+    // Keep real articles only, not missing pages or "may refer to" lists
+    const real = new Set((answer.pages || [])
+      .filter(p => p.ns === 0 && !p.missing && !p.pageprops)
+      .map(p => p.title));
+    for (const phrase of phrases) {
+      for (let name of [phrase, phrase.toLowerCase()]) {
+        for (let i = 0; i < 3 && forward.has(name); i++) name = forward.get(name);
+        // Ordinary lowercase words such as "don't play" are not the song "Don't Play"
+        const ordinaryWords = /^\p{Ll}+[\s'’]/u.test(phrase) && /\s\p{Lu}/u.test(name);
+        if (real.has(name) && !ordinaryWords) return name;
+      }
+    }
+    return null;
+  }
+
+  // True when every word of the article name is in the video title
+  function isNamedIn(articleName, title) {
+    const split = text => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    const titleWords = new Set(split(title));
+    return split(articleName.replace(/\([^)]*\)/g, ' ')).every(w => titleWords.has(w));
+  }
+
+  async function findArticle(title) {
+    // Best clue: a full name such as "Mark Rober" or "Mario Kart 8"
+    const name = await findExactName(title);
+    if (name) return getPreview({ titles: name });
+
+    const words = getKeywords(title);
+    if (!words.length) return null;
+    // Short titles: try to match every word first
+    let page = null;
+    if (words.length <= 4) page = await searchArticle(words.join(' '));
+    // Otherwise: accept the best article matching any of the words
+    if (!page && words.length > 1) page = await searchArticle(words.join(' OR '));
+    if (page) page.isGuess = !isNamedIn(page.title, title);
+    return page;
+  }
+
+  // ---------- Request line: 3 at a time, with saved answers ----------
+
+  const saved = new Map();
+  const waiting = [];
+  let running = 0;
+
+  function getArticle(title) {
+    if (!saved.has(title)) {
+      const answer = new Promise((resolve, reject) => waiting.push({ title, resolve, reject }));
+      saved.set(title, answer);
+      answer.then(
+        page => results.set(title, page ? page.title + (page.isGuess ? ' [guess]' : '') : 'No matching article'),
+        () => {
+          saved.delete(title);
+          results.set(title, 'Wikipedia did not respond');
+        }
+      );
+      runNext();
+    }
+    return saved.get(title);
+  }
+
+  function runNext() {
+    while (running < 3 && waiting.length) {
+      const job = waiting.shift();
+      running++;
+      findArticle(job.title)
+        .then(job.resolve, job.reject)
+        .finally(() => { running--; runNext(); });
+    }
+  }
+
+  // ---------- Drawing the preview ----------
+
+  function addDiv(parent, className, text) {
+    const div = document.createElement('div');
+    div.className = className;
+    div.textContent = text;
+    parent.append(div);
+  }
+
+  // Every separate piece of text inside a part of the page
+  function getTexts(el) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const texts = [];
+    while (walker.nextNode()) {
+      if (walker.currentNode.data.trim()) texts.push(walker.currentNode);
+    }
+    return texts;
+  }
+
+  // YouTube stores the channel name in different places, so try each one
+  function getChannel(video) {
+    const places = [
+      'ytd-channel-name #text',
+      '[class*="metadata-row"], [class*="MetadataRow"]',
+      'a[href^="/@"], a[href^="/channel/"]',
+    ];
+    // Text such as "1.2M views", "300 watching" or "2 days ago" is not a channel
+    const notChannel = /^[•·]$|^(no|[\d.,]+\s?[kmb]?)\s+(views?|watching)\b|^(streamed\s+)?\d+\s+\w+\s+ago$/i;
+    for (const place of places) {
+      for (const el of video.querySelectorAll(place)) {
+        // Only the first piece of text, because views and age can follow the name
+        const name = getTexts(el)[0]?.data.trim();
+        if (name && !notChannel.test(name)) return name;
+      }
+    }
+    return '';
+  }
+
+  function showChannel(card, channel) {
+    card.dataset.channel = channel;
+    card.querySelector('.wiki-channel').textContent = channel ? '· ' + channel : '';
+    card.title = card.dataset.search + (channel ? ' · ' + channel : '');
+  }
+
+  function fillCard(card, name, text, page) {
+    card.replaceChildren();
+    const label = document.createElement('div');
+    label.className = 'wiki-video';
+    addDiv(label, 'wiki-video-title', card.dataset.search);
+    addDiv(label, 'wiki-channel', '');
+    card.append(label);
+    showChannel(card, card.dataset.channel);
+    const box = document.createElement('div');
+    box.className = 'wiki-box';
+    const inside = document.createElement('div');
+    inside.className = 'wiki-page';
+    addDiv(inside, 'wiki-name', name);
+    if (page?.isGuess) {
+      const icon = document.createElement('span');
+      icon.className = 'wiki-guess';
+      icon.textContent = '?';
+      icon.title = 'Guess: this article name is not in the video title';
+      inside.querySelector('.wiki-name').append(icon);
+    }
+    // The picture goes before the text so the text wraps around it
+    if (page?.thumbnail) {
+      const img = document.createElement('img');
+      img.src = page.thumbnail.source;
+      img.alt = '';
+      inside.append(img);
+    }
+    addDiv(inside, 'wiki-text', text);
+    box.append(inside);
+    card.append(box);
+    if (page) {
+      card.href = page.fullurl;
+      card.wikiArticle = page.title;
+    }
+  }
+
+  // Swap the short summary for the whole article, the first time a card is used
+  async function loadFullArticle(card) {
+    if (!card.wikiArticle || card.wikiLoaded) return;
+    card.wikiLoaded = true;
+    try {
+      const answer = await askWikipedia({
+        titles: card.wikiArticle, prop: 'extracts',
+        explaintext: '1', exsectionformat: 'wiki',
+      });
+      const article = answer.pages?.[0]?.extract;
+      if (!article) return;
+      const full = document.createElement('div');
+      let headings = [];
+      for (const line of article.split('\n')) {
+        const text = line.trim();
+        if (!text) continue;
+        const heading = text.match(/^(={2,6})\s*(.+?)\s*\1$/);
+        if (heading) {
+          const level = heading[1].length;
+          if (/^(see also|notes|references|citations|further reading|external links)$/i.test(heading[2])) break;
+          // Forget earlier headings that turned out to have no text under them
+          headings = headings.filter(h => h.level < level);
+          headings.push({ level, text: heading[2] });
+          continue;
+        }
+        for (const h of headings) addDiv(full, h.level === 2 ? 'wiki-h2' : 'wiki-h3', h.text);
+        headings = [];
+        addDiv(full, 'wiki-p', text);
+      }
+      card.querySelector('.wiki-text').replaceChildren(...full.childNodes);
+    } catch (e) {
+      card.wikiLoaded = false; // Try again the next time the mouse rests here
+    }
+  }
+
+  // Cards scroll only after the mouse rests on them, so they do not block page scrolling
+  function openOnHover(card) {
+    let timer;
+    card.addEventListener('mouseenter', () => {
+      timer = setTimeout(() => {
+        card.classList.add('wiki-open');
+        loadFullArticle(card);
+      }, 400);
+    });
+    card.addEventListener('mouseleave', () => {
+      clearTimeout(timer);
+      card.classList.remove('wiki-open');
+    });
+  }
+
+  // Only look up articles for videos close to the visible screen
+  const watcher = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const card = entry.target;
+      watcher.unobserve(card);
+      getArticle(card.dataset.search).then(
+        page => page
+          ? fillCard(card, page.title, page.extract || 'Open the article to read more.', page)
+          : fillCard(card, 'No matching article', 'Wikipedia has no result for this title.'),
+        () => fillCard(card, 'Wikipedia did not respond', 'Refresh the page to try again.')
+      );
+    }
+  }, { rootMargin: '400px' });
+
+  function replaceVideo(video) {
+    const titleEl = video.querySelector('h3, #video-title');
+    const title = titleEl?.textContent.trim();
+    if (!title) return;
+
+    const oldCard = video.querySelector(':scope > .wiki-card');
+    const channel = getChannel(video);
+    if (oldCard && video.dataset.wikiTitle === title) {
+      // The channel name can load later than the title
+      if (channel && oldCard.dataset.channel !== channel) showChannel(oldCard, channel);
+      return;
+    }
+    if (oldCard) {
+      watcher.unobserve(oldCard);
+      oldCard.remove();
+    }
+
+    const card = document.createElement('a');
+    card.className = 'wiki-card';
+    card.target = '_blank';
+    card.rel = 'noopener';
+    card.dataset.search = title;
+    card.addEventListener('click', e => e.stopPropagation());
+    card.dataset.channel = channel;
+    openOnHover(card);
+    fillCard(card, 'Finding article…', '');
+
+    video.dataset.wikiTitle = title;
+    video.append(card);
+    watcher.observe(card);
+  }
+
+  // YouTube keeps loading more videos, so check again regularly
+  setInterval(() => document.querySelectorAll(SPOTS.join(',')).forEach(replaceVideo), 700);
+})();
